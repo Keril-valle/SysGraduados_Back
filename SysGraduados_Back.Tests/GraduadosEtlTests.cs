@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.RegularExpressions;
 using ClosedXML.Excel;
@@ -7,7 +6,9 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
+using SysGraduados_Back.Controllers;
 using SysGraduados_Back.Importaciones;
+using SysGraduados_Back.Estadisticas;
 
 namespace SysGraduados_Back.Tests;
 
@@ -60,13 +61,14 @@ public sealed class GraduadosEtlTests
             cnn.InitialCatalog = nombre;
             await using var basePrueba = new SqlConnection(cnn.ConnectionString);
             await basePrueba.OpenAsync();
-            foreach (var migracion in new[] { "002_integridad_etl.sql", "003_lotes_etl.sql", "004_confirmar_fila_etl.sql" })
+            foreach (var migracion in new[] { "002_integridad_etl.sql", "003_lotes_etl.sql", "004_confirmar_fila_etl.sql", "005_estados_titulacion.sql",
+                "006_estadisticas_graduacion.sql", "007_indice_estadisticas.sql", "008_titulo_estadisticas.sql",
+                "009_conciliacion_graduados.sql", "010_indice_busqueda_persona.sql", "011_acceso_administrativo.sql" })
                 foreach (var bloque in Regex.Split(await File.ReadAllTextAsync(Path.Combine(scripts, migracion)), @"(?im)^\s*GO[ \t]*\r?$"))
                     if (!string.IsNullOrWhiteSpace(bloque))
                         await Ejecutar(basePrueba, bloque);
 
             await Ejecutar(basePrueba, """
-                INSERT dbo.estado_titulacion(nombre) VALUES(N'VIGENTE');
                 INSERT dbo.grado_academico(nombre) VALUES(N'Bachillerato');
                 INSERT dbo.carrera(nombre) VALUES(N'Carrera sintética');
                 INSERT dbo.unidad_academica(codigo_unidad,nombre) VALUES(N'N',N'Nicoya');
@@ -78,18 +80,15 @@ public sealed class GraduadosEtlTests
                 host.ConfigureAppConfiguration((_, builder) => builder.AddInMemoryCollection(new Dictionary<string, string?>
                 {
                     ["ConnectionStrings:Graduados"] = cnn.ConnectionString,
-                    ["Etl:TokenOperador"] = "local-fixture-operator",
-                    ["Etl:TokenRevisor"] = "local-fixture-reviewer",
-                    ["Etl:NombreRevisor"] = "Revisor de pruebas",
                     ["Etl:TipoIdentificacion"] = "CR"
                 })));
-            using var cliente = app.CreateClient(new() { BaseAddress = new Uri("https://localhost") });
+            using var visitante = BaseAltaPruebas.Cliente(app);
             using var libro = Libro(NuevaFila("T1", "31/01/2022"), NuevaFila("T2", "31/01/2022"),
                 NuevaFila("T1", "31/02/2022"), NuevaFila("T1", "31/01/2022"));
             var datos = libro.ToArray();
 
-            Assert.Equal(HttpStatusCode.Unauthorized, (await Cargar(cliente, datos)).StatusCode);
-            cliente.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "local-fixture-operator");
+            Assert.Equal(HttpStatusCode.Unauthorized, (await Cargar(visitante, datos)).StatusCode);
+            using var cliente = await BaseAltaPruebas.AdminAsync(app);
             using var archivoSinHoja = new XLWorkbook();
             archivoSinHoja.AddWorksheet("Otra").Cell("A1").Value = "Encabezado";
             using var sinHoja = new MemoryStream();
@@ -137,13 +136,122 @@ public sealed class GraduadosEtlTests
             Assert.Equal(1, lotes[0]!.nuevas + lotes[2]!.nuevas);
             Assert.Equal(1, lotes[0]!.pendientes + lotes[2]!.pendientes);
 
-            cliente.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "local-fixture-reviewer");
             var candidatas = await cliente.GetFromJsonAsync<System.Text.Json.JsonElement>($"{Ruta}/{lote.id_lote}/filas/5/candidatas");
             var candidata = Assert.Single(candidatas.EnumerateArray()).GetProperty("id_titulacion").GetInt32();
             var revision = await cliente.PostAsJsonAsync($"{Ruta}/{lote.id_lote}/filas/5/revision",
                 new { decision = "vincular", justificacion = "Mismo evento", idCandidata = candidata });
             Assert.Equal(HttpStatusCode.OK, revision.StatusCode);
             Assert.Equal(1, (await revision.Content.ReadFromJsonAsync<ResumenLote>())!.vinculadas);
+            Assert.Equal(BaseAltaPruebas.Usuario, await Ejecutar(basePrueba, """
+                SELECT u.usuario FROM dbo.revision_duplicado r
+                JOIN dbo.usuario_administrativo u ON u.id_usuario=r.id_usuario_revisor
+                WHERE r.decision=N'vincular'
+                """));
+            await Ejecutar(basePrueba, """
+                INSERT dbo.titulacion(id_persona,codigo_titulo,id_estado,fecha_juramentacion,origen_registro)
+                SELECT p.id_persona,N'T1',e.id_estado,'20230101',N'prueba'
+                FROM dbo.persona p CROSS JOIN dbo.estado_titulacion e WHERE e.nombre=N'VIGENTE';
+                INSERT dbo.titulacion(id_persona,codigo_titulo,id_estado,fecha_juramentacion,origen_registro)
+                SELECT p.id_persona,N'T1',e.id_estado,'20221231',N'prueba'
+                FROM dbo.persona p CROSS JOIN dbo.estado_titulacion e WHERE e.nombre=N'ANULADO';
+                """);
+            const string estadisticas = "/api/estadisticas";
+            var rutaConciliacion = $"{Ruta}/{lote.id_lote}/conciliacion";
+            const string rutaBusqueda = "/api/graduados/buscar";
+            var cedula = new { tipo = "cedula", consulta = "0-0123-4567" };
+            var respuestaCedula = await visitante.PostAsJsonAsync(rutaBusqueda, cedula);
+            respuestaCedula.EnsureSuccessStatusCode();
+            var coincidencia = Assert.Single((await respuestaCedula.Content.ReadFromJsonAsync<GraduadosController.ResultadoBusqueda>())!.Personas);
+            Assert.Equal("Persona Ejemplo", coincidencia.Nombre);
+            Assert.DoesNotContain("001234567", await respuestaCedula.Content.ReadAsStringAsync());
+            Assert.Equal(5, coincidencia.Titulaciones.Length);
+            Assert.All(coincidencia.Titulaciones, t => Assert.False(string.IsNullOrWhiteSpace(t.Sede)));
+            Assert.DoesNotContain(coincidencia.Titulaciones, t => t.FechaJuramentacion == new DateOnly(2022, 12, 31));
+            var respuestaNombre = await cliente.PostAsJsonAsync(rutaBusqueda, new { tipo = "nombre", consulta = "Pérsona Ejem" });
+            respuestaNombre.EnsureSuccessStatusCode();
+            Assert.Equal(coincidencia.Id,
+                Assert.Single((await respuestaNombre.Content.ReadFromJsonAsync<GraduadosController.ResultadoBusqueda>())!.Personas).Id);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await visitante.GetAsync(rutaConciliacion)).StatusCode);
+            var conciliacion = await cliente.GetFromJsonAsync<FilaConciliacion[]>(rutaConciliacion);
+            var bachillerato = Assert.Single(conciliacion!, f => f.Anio == 2022 && f.Grado == "Bachillerato");
+            Assert.Equal(new FilaConciliacion(2022, "Bachillerato", 4, 1, 2, 324, 320), bachillerato);
+            Assert.Contains(new FilaConciliacion(2025, "Maestría", 0, 0, 0, 5, 5), conciliacion!);
+            Assert.Equal(HttpStatusCode.NotFound, (await cliente.GetAsync($"{Ruta}/999999/conciliacion")).StatusCode);
+            var personas = $"{estadisticas}/personas-por-titulaciones";
+            Assert.Equal(new GrupoPersonas(5, 1), Assert.Single((await cliente.GetFromJsonAsync<GrupoPersonas[]>(personas))!));
+            Assert.Equal(new GrupoPersonas(1, 1), Assert.Single((await cliente.GetFromJsonAsync<GrupoPersonas[]>(
+                $"{personas}?anioDesde=2023"))!));
+            Assert.Empty((await cliente.GetFromJsonAsync<GrupoPersonas[]>($"{personas}?codigoUnidad=ausente"))!);
+            var resumen = await cliente.GetFromJsonAsync<ResumenEstadistico>($"{estadisticas}/resumen");
+            Assert.Equal(new ResumenEstadistico(5, 1), resumen);
+            Assert.Equal(resumen!.Titulaciones, await Ejecutar(basePrueba, """
+                SELECT COUNT_BIG(*) FROM dbo.titulacion t JOIN dbo.estado_titulacion e ON e.id_estado=t.id_estado
+                WHERE e.nombre=N'VIGENTE';
+                """));
+            Assert.Equal(new ResumenEstadistico(4, 1), await cliente.GetFromJsonAsync<ResumenEstadistico>(
+                $"{estadisticas}/resumen?anioDesde=2022&anioHasta=2022&codigoUnidad=N&idGrado=1&idCarrera=1"));
+            Assert.Equal(new ResumenEstadistico(0, 0), await cliente.GetFromJsonAsync<ResumenEstadistico>(
+                $"{estadisticas}/resumen?codigoUnidad=ausente"));
+            Assert.Equal(HttpStatusCode.BadRequest, (await cliente.GetAsync($"{estadisticas}/resumen?anioHasta=9999")).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await cliente.GetAsync($"{estadisticas}/resumen?anioDesde=2023&anioHasta=2022")).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await cliente.GetAsync($"{estadisticas}/distribucion/no-valida")).StatusCode);
+            var ranking = await cliente.GetFromJsonAsync<GrupoEstadistico[]>($"{estadisticas}/distribucion/titulo");
+            Assert.Equal(5L, ranking!.Sum(g => g.Titulaciones));
+            foreach (var cruce in new[] { "anio-grado", "campus-sexo", "carrera-campus" })
+            {
+                var celdas = await cliente.GetFromJsonAsync<CeldaEstadistica[]>($"{estadisticas}/cruces/{cruce}");
+                Assert.Equal(5L, celdas!.Sum(c => c.Titulaciones));
+                foreach (var fila in celdas!.GroupBy(c => c.ClaveFila))
+                {
+                    var total = fila.Sum(x => x.Titulaciones);
+                    Assert.All(fila, c =>
+                    {
+                        Assert.Equal(total, c.TotalFila);
+                        Assert.Equal(decimal.Round(100m * c.Titulaciones / total, 2, MidpointRounding.AwayFromZero), c.PorcentajeFila);
+                        Assert.Equal(1L, c.PersonasGraduadas);
+                    });
+                }
+            }
+            var comparacion = await cliente.GetFromJsonAsync<ComparacionAnual>($"{estadisticas}/comparacion-anual?fechaCorte=2023-12-31");
+            Assert.Equal(1L, comparacion!.Actual.Titulaciones);
+            Assert.Equal(4L, comparacion.Anterior.Titulaciones);
+            Assert.Equal(-75m, comparacion.CambioTitulaciones.Porcentaje);
+            Assert.Equal(HttpStatusCode.BadRequest, (await cliente.GetAsync($"{estadisticas}/comparacion-anual")).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await cliente.GetAsync($"{estadisticas}/cruces/invalido")).StatusCode);
+            var parcial = await cliente.GetFromJsonAsync<ComparacionAnual>($"{estadisticas}/comparacion-anual?fechaCorte=2023-01-01");
+            Assert.Equal(1L, parcial!.Actual.Titulaciones);
+            Assert.Equal(0L, parcial.Anterior.Titulaciones);
+            Assert.Null(parcial.CambioPersonas.Porcentaje);
+            var intervalo = await cliente.GetFromJsonAsync<ComparacionAnual>(
+                $"{estadisticas}/comparacion-anual?fechaInicio=2023-02-01&fechaCorte=2023-12-31");
+            Assert.Equal(new DateOnly(2023, 2, 1), intervalo!.InicioActual);
+            Assert.Equal(new DateOnly(2022, 2, 1), intervalo.InicioAnterior);
+            Assert.Equal(0L, intervalo.Actual.Titulaciones);
+            Assert.Equal(HttpStatusCode.BadRequest, (await cliente.GetAsync(
+                $"{estadisticas}/comparacion-anual?fechaInicio=2022-01-01&fechaCorte=2023-12-31")).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await cliente.GetAsync(
+                $"{estadisticas}/comparacion-anual?fechaInicio=2023-08-01&fechaCorte=2023-07-31")).StatusCode);
+            var bisiesto = await cliente.GetFromJsonAsync<ComparacionAnual>($"{estadisticas}/comparacion-anual?fechaCorte=2024-02-29&codigoUnidad=ausente");
+            Assert.Equal(new DateOnly(2023, 2, 28), bisiesto!.CorteAnterior);
+            Assert.Equal(0L, bisiesto.Anterior.Titulaciones);
+            Assert.Empty((await cliente.GetFromJsonAsync<CeldaEstadistica[]>($"{estadisticas}/cruces/anio-grado?codigoUnidad=ausente"))!);
+            Assert.Equal(HttpStatusCode.BadRequest, (await cliente.GetAsync($"{estadisticas}/comparacion-anual?fechaCorte=2023-02-01&anioDesde=2022")).StatusCode);
+            var anios = await cliente.GetFromJsonAsync<GrupoEstadistico[]>($"{estadisticas}/distribucion/anio");
+            Assert.Equal(new[] { "2022", "2023" }, anios!.Select(grupo => grupo.Clave));
+            Assert.All(anios!, grupo => Assert.Equal(1, grupo.PersonasGraduadas));
+            foreach (var dimension in new[] { "campus", "grado", "carrera", "sexo", "pais" })
+            {
+                var grupo = Assert.Single((await cliente.GetFromJsonAsync<GrupoEstadistico[]>($"{estadisticas}/distribucion/{dimension}"))!);
+                Assert.Equal(5, grupo.Titulaciones);
+                Assert.Equal(1, grupo.PersonasGraduadas);
+                if (dimension is "pais" or "sexo")
+                {
+                    Assert.Null(grupo.Clave);
+                    Assert.Equal("Sin registrar", grupo.Etiqueta);
+                }
+            }
+            Assert.Empty((await cliente.GetFromJsonAsync<GrupoEstadistico[]>(
+                $"{estadisticas}/distribucion/campus?codigoUnidad=ausente"))!);
         }
         finally
         {

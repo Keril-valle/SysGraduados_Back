@@ -1,6 +1,106 @@
-@SysGraduados_Back_HostAddress = http://localhost:5158
+@SysGraduados_Back_HostAddress = https://localhost:7103
+@usuario = ADMIN_DE_PRUEBA
+@contrasena = CONTRASENA_DE_PRUEBA
+@idPersona = 21
+@idTitulacion = 84
 
 GET {{SysGraduados_Back_HostAddress}}/weatherforecast/
 Accept: application/json
 
 ###
+
+# El cliente HTTP debe conservar las cookies entre solicitudes.
+# @name csrfAnonimo
+GET {{SysGraduados_Back_HostAddress}}/api/auth/csrf
+
+###
+
+POST {{SysGraduados_Back_HostAddress}}/api/auth/login
+X-CSRF-TOKEN: {{csrfAnonimo.response.body.$.token}}
+Content-Type: application/json
+
+{ "usuario": "{{usuario}}", "contrasena": "{{contrasena}}" }
+
+###
+
+# @name csrfAdmin
+GET {{SysGraduados_Back_HostAddress}}/api/auth/csrf
+
+###
+
+GET {{SysGraduados_Back_HostAddress}}/api/auth/sesion
+
+###
+
+# Alta en una base de prueba con una oferta T1.
+POST {{SysGraduados_Back_HostAddress}}/api/graduados
+X-CSRF-TOKEN: {{csrfAdmin.response.body.$.token}}
+Content-Type: application/json
+
+{
+  "persona": {
+    "cedula": "0-0123-4567",
+    "nombre": "María José",
+    "primerApellido": "D’Ávila"
+  },
+  "titulaciones": [{ "codigoTitulo": "T1", "fechaJuramentacion": "2024-02-29" }]
+}
+
+###
+
+# Sustituir el identificador por el idPersona que devuelve el alta.
+POST {{SysGraduados_Back_HostAddress}}/api/graduados
+X-CSRF-TOKEN: {{csrfAdmin.response.body.$.token}}
+Content-Type: application/json
+
+{
+  "idPersona": {{idPersona}},
+  "titulaciones": [{ "codigoTitulo": "T1", "fechaJuramentacion": "2025-07-11" }]
+}
+
+###
+
+# @name persona
+GET {{SysGraduados_Back_HostAddress}}/api/admin/personas/{{idPersona}}
+
+###
+
+GET {{SysGraduados_Back_HostAddress}}/api/admin/personas/{{idPersona}}/titulaciones
+
+###
+
+PUT {{SysGraduados_Back_HostAddress}}/api/admin/personas/{{idPersona}}
+If-Match: {{persona.response.headers.ETag}}
+X-CSRF-TOKEN: {{csrfAdmin.response.body.$.token}}
+Content-Type: application/json
+
+{
+  "cedula": "0-0123-4567",
+  "nombre": "María José",
+  "primerApellido": "D’Ávila",
+  "segundoApellido": null,
+  "correoElectronico": null,
+  "telefonos": [],
+  "carnet": null,
+  "sexoRegistrado": null,
+  "codigoPais": null
+}
+
+###
+
+# @name titulacion
+GET {{SysGraduados_Back_HostAddress}}/api/admin/titulaciones/{{idTitulacion}}
+
+###
+
+PUT {{SysGraduados_Back_HostAddress}}/api/admin/titulaciones/{{idTitulacion}}
+If-Match: {{titulacion.response.headers.ETag}}
+X-CSRF-TOKEN: {{csrfAdmin.response.body.$.token}}
+Content-Type: application/json
+
+{ "codigoTitulo": "T1", "fechaJuramentacion": "2025-07-12", "idEstado": 1 }
+
+###
+
+POST {{SysGraduados_Back_HostAddress}}/api/auth/logout
+X-CSRF-TOKEN: {{csrfAdmin.response.body.$.token}}

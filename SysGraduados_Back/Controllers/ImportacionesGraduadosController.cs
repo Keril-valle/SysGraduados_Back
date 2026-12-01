@@ -1,16 +1,24 @@
 using System.Data;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Xml;
 using ClosedXML.Excel;
+using Dapper;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using SysGraduados_Back.Importaciones;
+using SysGraduados_Back.Graduados;
+using SysGraduados_Back.Seguridad;
 
 namespace SysGraduados_Back.Controllers;
 
 [ApiController]
+[FalloSqlPrivado]
+[Authorize(Roles = CuentasAdmin.Rol)]
+[AutoValidateAntiforgeryToken]
+[ErroresEntradaPrivada]
+[ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 [Route("api/importaciones/graduados")]
 public sealed class ImportacionesGraduadosController(EtlSql sql, IConfiguration configuracion) : ControllerBase
 {
@@ -20,9 +28,6 @@ public sealed class ImportacionesGraduadosController(EtlSql sql, IConfiguration 
     [RequestSizeLimit(MaximoArchivo + 65536)]
     public async Task<IActionResult> Cargar(IFormFile archivo, CancellationToken ct)
     {
-        if (!Autorizado("TokenOperador"))
-            return Unauthorized();
-
         var tipo = configuracion["Etl:TipoIdentificacion"]?.Trim();
         if (string.IsNullOrEmpty(tipo) || tipo.Length > 64)
             return Problem("Configure Etl:TipoIdentificacion con el criterio autorizado para este histórico.",
@@ -62,18 +67,25 @@ public sealed class ImportacionesGraduadosController(EtlSql sql, IConfiguration 
     [HttpGet("{id:int}")]
     public async Task<IActionResult> Consultar(int id, CancellationToken ct)
     {
-        if (!Autorizado("TokenOperador"))
-            return Unauthorized();
-
         var lote = await sql.Resumen(id, ct);
         return lote is null ? NotFound() : Ok(lote);
+    }
+
+    [HttpGet("{id:int}/conciliacion")]
+    public async Task<IActionResult> Conciliacion(int id, CancellationToken ct)
+    {
+        if (await sql.Resumen(id, ct) is null)
+            return NotFound();
+
+        await using var conexion = await sql.Conectar(ct);
+        const string consulta = "SELECT * FROM dbo.conciliacion_graduados(@id) ORDER BY Anio, Grado";
+        var filas = await conexion.QueryAsync<FilaConciliacion>(new CommandDefinition(consulta, new { id }, cancellationToken: ct));
+        return Ok(filas);
     }
 
     [HttpGet("{id:int}/incidencias.xlsx")]
     public async Task<IActionResult> Incidencias(int id, CancellationToken ct)
     {
-        if (!Autorizado("TokenOperador"))
-            return Unauthorized();
         if (await sql.Resumen(id, ct) is null)
             return NotFound();
 
@@ -121,9 +133,6 @@ public sealed class ImportacionesGraduadosController(EtlSql sql, IConfiguration 
     [HttpGet("{id:int}/filas/{fila:int}/candidatas")]
     public async Task<IActionResult> Candidatas(int id, int fila, CancellationToken ct)
     {
-        if (!Autorizado("TokenRevisor"))
-            return Unauthorized();
-
         await using var conexion = await sql.Conectar(ct);
         await using var comando = new SqlCommand("""
             SELECT t.id_titulacion, t.codigo_titulo, t.fecha_juramentacion
@@ -147,25 +156,29 @@ public sealed class ImportacionesGraduadosController(EtlSql sql, IConfiguration 
     [HttpPost("{id:int}/filas/{fila:int}/revision")]
     public async Task<IActionResult> Revisar(int id, int fila, Revision entrada, CancellationToken ct)
     {
-        if (!Autorizado("TokenRevisor"))
-            return Unauthorized();
-        var revisor = configuracion["Etl:NombreRevisor"];
-        if (string.IsNullOrWhiteSpace(revisor) || revisor.Length > 256)
-            return Problem("Configure Etl:NombreRevisor.", statusCode: StatusCodes.Status503ServiceUnavailable);
+        var revisor = CuentasAdmin.Identidad(User);
         if (entrada.Decision is not ("vincular" or "crear") || string.IsNullOrWhiteSpace(entrada.Justificacion))
             return BadRequest(new { error = "Indique una decisión válida y su justificación." });
 
         await using var conexion = await sql.Conectar(ct);
+        await using var transaccion = await conexion.BeginTransactionAsync(ct);
         await using var comando = EtlSql.Procedimiento(conexion, "dbo.etl_confirmar_fila");
+        comando.Transaction = (SqlTransaction)transaccion;
         comando.Parameters.Add("@id_lote", SqlDbType.Int).Value = id;
         comando.Parameters.Add("@numero_fila", SqlDbType.Int).Value = fila;
         comando.Parameters.Add("@decision", SqlDbType.NVarChar, 16).Value = entrada.Decision;
-        comando.Parameters.Add("@revisado_por", SqlDbType.NVarChar, 256).Value = revisor;
+        comando.Parameters.Add("@revisado_por", SqlDbType.NVarChar, 256).Value = revisor.Usuario;
         comando.Parameters.Add("@justificacion", SqlDbType.NVarChar, -1).Value = entrada.Justificacion;
         comando.Parameters.Add("@id_candidata", SqlDbType.Int).Value = (object?)entrada.IdCandidata ?? DBNull.Value;
         try
         {
             await comando.ExecuteNonQueryAsync(ct);
+            await conexion.ExecuteAsync(new CommandDefinition("""
+                UPDATE r SET id_usuario_revisor=@idUsuario
+                FROM dbo.revision_duplicado r JOIN dbo.stg_titulacion s ON s.id_staging=r.id_staging
+                WHERE s.id_lote=@id AND s.numero_fila=@fila AND r.decision IS NOT NULL;
+                """, new { revisor.IdUsuario, id, fila }, transaccion, cancellationToken: ct));
+            await transaccion.CommitAsync(ct);
         }
         catch (SqlException error) when (error.Number is >= 51004 and <= 51008)
         {
@@ -176,13 +189,4 @@ public sealed class ImportacionesGraduadosController(EtlSql sql, IConfiguration 
 
     public sealed record Revision(string Decision, string Justificacion, int? IdCandidata);
 
-    private bool Autorizado(string clave)
-    {
-        var esperado = configuracion[$"Etl:{clave}"];
-        var recibido = Request.Headers.Authorization.ToString();
-        return !string.IsNullOrWhiteSpace(esperado) && recibido.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
-            && CryptographicOperations.FixedTimeEquals(
-                SHA256.HashData(Encoding.UTF8.GetBytes(esperado)),
-                SHA256.HashData(Encoding.UTF8.GetBytes(recibido[7..])));
-    }
 }

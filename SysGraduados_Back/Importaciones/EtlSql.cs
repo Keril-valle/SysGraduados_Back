@@ -9,7 +9,7 @@ public sealed record ResumenLote(int id_lote, string estado, int leidas, int nue
 
 public sealed class EtlSql(IConfiguration configuracion)
 {
-    public async Task<SqlConnection> Conectar(CancellationToken cancelacion)
+    public async Task<SqlConnection> Conectar(CancellationToken cancelacion = default)
     {
         var conexion = new SqlConnection(configuracion.GetConnectionString("Graduados")
             ?? throw new InvalidOperationException("Configure ConnectionStrings:Graduados."));

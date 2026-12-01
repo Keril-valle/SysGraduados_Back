@@ -8,9 +8,9 @@ La entrada es **Titulaciones Chorotega 2010-2026.xlsx**, hoja **Exportar Hoja de
 
 ## Configuración
 
-Aplicá los scripts 001–004 de SysGraduados_bd en orden. En una instalación existente que ya tiene 001, aplicá a partir de 002. Cargá los catálogos de oferta, país y estado con datos autorizados. La creación de titulaciones requiere el estado VIGENTE.
+Aplicá los scripts pendientes de SysGraduados_bd en orden hasta la migración 011. Cargá los catálogos de oferta, país y estado con datos autorizados. La creación de titulaciones requiere el estado VIGENTE.
 
-Configurá mediante secretos o variables de entorno ConnectionStrings__Graduados, Etl__TipoIdentificacion y Etl__TokenOperador. Para habilitar revisiones configurá Etl__TokenRevisor y Etl__NombreRevisor. Usá tokens distintos por permiso. Los endpoints reciben Authorization: Bearer y la carga usa multipart con el campo archivo.
+Configurá mediante secretos o variables de entorno `ConnectionStrings__Graduados` y `Etl__TipoIdentificacion`. Todas las rutas de importación requieren una sesión Admin. La carga y la revisión también requieren `X-CSRF-TOKEN`. La carga usa multipart con el campo `archivo` y la revisión registra la cuenta autenticada. [Guía de acceso](../Seguridad/README.md)
 
 La API devuelve los contadores del lote, exporta un XLSX corregible de filas rechazadas y permite consultar las candidatas de una revisión por fila. Corregí y subí el archivo exportado para procesar solo las filas rechazadas. Una coincidencia queda pendiente hasta que el revisor la vincule o autorice un nuevo evento con justificación.
 
