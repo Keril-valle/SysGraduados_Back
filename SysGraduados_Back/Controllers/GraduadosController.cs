@@ -97,26 +97,34 @@ public sealed class GraduadosController(EtlSql sql) : ControllerBase
               )
               """;
 
-        const int limite = 20;
+        const int limite = 4;
         var consulta = $"""
             WITH personas AS (
-                SELECT TOP (@tope) p.id_persona,
+                SELECT p.id_persona, p.primer_apellido, p.segundo_apellido, p.nombre AS nombre_base,
                        CONCAT_WS(N' ', p.nombre, p.primer_apellido, NULLIF(p.segundo_apellido, N'')) AS Nombre
                 FROM dbo.persona AS p
                 WHERE {condicion}
                   AND EXISTS (SELECT 1 FROM dbo.estadistica_titulacion_vigente t WHERE t.id_persona = p.id_persona)
                 ORDER BY p.primer_apellido, p.segundo_apellido, p.nombre, p.id_persona
+                OFFSET @desplazamiento ROWS FETCH NEXT @tope ROWS ONLY
             )
             SELECT p.id_persona AS PersonaId, p.Nombre, t.id_titulacion AS Id, t.titulo AS Titulo,
                    t.campus AS Sede, t.fecha_juramentacion AS FechaJuramentacion
             FROM personas p
             JOIN dbo.estadistica_titulacion_vigente t ON p.id_persona = t.id_persona
-            ORDER BY p.Nombre, p.id_persona, t.fecha_juramentacion DESC, t.id_titulacion
+            ORDER BY p.primer_apellido, p.segundo_apellido, p.nombre_base, p.id_persona,
+                     t.fecha_juramentacion DESC, t.id_titulacion
             """;
 
         var patrones = string.Join(' ', terminos.Select(t =>
             t.Replace("~", "~~").Replace("%", "~%").Replace("_", "~_").Replace("[", "~[") + "%"));
-        var parametros = new { tope = limite + 1, identificacion = new DbString { Value = identificacion, Length = 64 }, patrones };
+        var parametros = new
+        {
+            tope = limite + 1,
+            desplazamiento = (entrada.Pagina - 1L) * limite,
+            identificacion = new DbString { Value = identificacion, Length = 64 },
+            patrones
+        };
         await using var conexion = await sql.Conectar();
         var filas = await conexion.QueryAsync<Fila>(consulta, parametros);
         var personas = filas.GroupBy(f => f.PersonaId).Select(grupo =>
@@ -125,7 +133,8 @@ public sealed class GraduadosController(EtlSql sql) : ControllerBase
         return Ok(new ResultadoBusqueda(personas.Take(limite).ToArray(), personas.Length > limite));
     }
 
-    public sealed record Busqueda([Required] string Tipo, [Required, StringLength(160)] string Consulta);
+    public sealed record Busqueda([Required] string Tipo, [Required, StringLength(160)] string Consulta,
+        [Range(1, int.MaxValue)] int Pagina = 1);
     public sealed record ResultadoBusqueda(Persona[] Personas, bool HayMas);
     public sealed record Persona(int Id, string Nombre, Titulacion[] Titulaciones);
     public sealed record Titulacion(int Id, string Titulo, string Sede, DateOnly FechaJuramentacion);

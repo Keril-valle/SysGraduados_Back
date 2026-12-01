@@ -20,6 +20,44 @@ public sealed class RegistroManualTests
     internal const string Ruta = "/api/graduados";
 
     [EntornoFact("ETL_TEST_SQL")]
+    public async Task BusquedaPaginaPersonasSinSepararSusTitulaciones()
+    {
+        await using var datos = await BaseAltaPruebas.CrearAsync();
+        await using var app = datos.Aplicacion();
+        using var publico = BaseAltaPruebas.Cliente(app);
+        await using var db = new SqlConnection(datos.Conexion);
+        await db.ExecuteAsync("""
+            WITH numeros AS (
+                SELECT 1 AS numero
+                UNION ALL SELECT numero + 1 FROM numeros WHERE numero < 6
+            )
+            INSERT dbo.persona(tipo_identificacion, numero_identificacion, nombre, primer_apellido)
+            SELECT N'CR', CONVERT(nvarchar(2), numero), N'Consulta', CONCAT(N'Paginada ', 100 + numero)
+            FROM numeros;
+
+            INSERT dbo.titulacion(id_persona, codigo_titulo, id_estado, fecha_juramentacion, origen_registro)
+            SELECT p.id_persona, o.codigo_titulo, e.id_estado, '20240101', N'prueba'
+            FROM dbo.persona p CROSS JOIN dbo.estado_titulacion e CROSS JOIN dbo.oferta_titulo o
+            WHERE e.nombre = N'VIGENTE' AND p.numero_identificacion <> N'1';
+            """);
+
+        const string buscar = Ruta + "/buscar";
+        using var primera = await publico.PostAsJsonAsync(buscar, new { tipo = "nombre", consulta = "Consulta" });
+        using var segunda = await publico.PostAsJsonAsync(buscar, new { tipo = "nombre", consulta = "Consulta", pagina = 2 });
+        using var invalida = await publico.PostAsJsonAsync(buscar, new { tipo = "nombre", consulta = "Consulta", pagina = 0 });
+        primera.EnsureSuccessStatusCode();
+        segunda.EnsureSuccessStatusCode();
+        var inicial = (await primera.Content.ReadFromJsonAsync<GraduadosController.ResultadoBusqueda>())!;
+        var final = (await segunda.Content.ReadFromJsonAsync<GraduadosController.ResultadoBusqueda>())!;
+        Assert.Equal(Enumerable.Range(102, 4).Select(n => $"Consulta Paginada {n}"), inicial.Personas.Select(p => p.Nombre));
+        Assert.Equal("Consulta Paginada 106", Assert.Single(final.Personas).Nombre);
+        Assert.All(inicial.Personas.Concat(final.Personas), p => Assert.Equal(2, p.Titulaciones.Length));
+        Assert.True(inicial.HayMas);
+        Assert.False(final.HayMas);
+        Assert.Equal(HttpStatusCode.BadRequest, invalida.StatusCode);
+    }
+
+    [EntornoFact("ETL_TEST_SQL")]
     public async Task AltaInicialYAnexionAparecenEnBuscadorYEstadisticas()
     {
         await using var datos = await BaseAltaPruebas.CrearAsync();
